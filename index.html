@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1e1e1e">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <title>Kalender</title>
@@ -41,11 +42,12 @@ button:disabled{opacity:.6;cursor:default}
 </div>
 <script>
 (() => {
-const INFO = new TextEncoder().encode("kalender/v1");
+const INFO = new TextEncoder().encode("kalender/v2");
 const te = new TextEncoder(), td = new TextDecoder();
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const b64 = b => { b = new Uint8Array(b); let s = ""; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768)); return btoa(s); };
 const S = crypto.subtle;
+const EC = { name: "ECDH", namedCurve: "P-256" };
 const $ = id => document.getElementById(id);
 const get = async (name, json = true) => {
   const r = await fetch(name + "?t=" + Date.now(), { cache: "no-store" });
@@ -61,16 +63,44 @@ async function unwrapPkcs8(keys, user, pw) {
   const k = await kek(user, pw, keys.kdf);
   return S.decrypt({ name: "AES-GCM", iv: unb64(keys.key.iv), additionalData: te.encode("key") }, k, unb64(keys.key.ct));
 }
-const importPriv = (pkcs8, ext = false) => S.importKey("pkcs8", pkcs8, { name: "ECDH", namedCurve: "P-256" }, ext, ["deriveBits"]);
-
-async function openBox(priv, name, box) {
-  const epk = unb64(box.epk);
-  const pub = await S.importKey("raw", epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
-  const bits = await S.deriveBits({ name: "ECDH", public: pub }, priv, 256);
+async function rewrap(keys, user, oldPw, newPw) {
+  let pkcs8;
+  try { pkcs8 = await unwrapPkcs8(keys, user, oldPw); } catch { throw new Error("Aktuelles Passwort stimmt nicht."); }
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const out = { ...keys, kdf: { name: "PBKDF2", hash: "SHA-256", iter: Math.max(600000, keys.kdf.iter), salt: b64(salt) } };
+  const k = await kek(user, newPw, out.kdf);
+  out.key = { iv: b64(iv), ct: b64(await S.encrypt({ name: "AES-GCM", iv, additionalData: te.encode("key") }, k, pkcs8)) };
+  return out;
+}
+async function wrapKey(bits, epk, usage) {
   const hk = await S.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
-  const k = await S.deriveKey({ name: "HKDF", hash: "SHA-256", salt: epk, info: INFO }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  return S.deriveKey({ name: "HKDF", hash: "SHA-256", salt: epk, info: INFO }, hk, { name: "AES-GCM", length: 256 }, false, [usage]);
+}
+async function openBox(priv, name, box) {
+  const r = box.r.find(x => x.id === "u");
+  const epk = unb64(r.epk);
+  const pub = await S.importKey("raw", epk, EC, false, []);
+  const w = await wrapKey(await S.deriveBits({ name: "ECDH", public: pub }, priv, 256), epk, "decrypt");
+  const cek = await S.decrypt({ name: "AES-GCM", iv: unb64(r.iv), additionalData: te.encode(name + "|u") }, w, unb64(r.k));
+  const k = await S.importKey("raw", cek, "AES-GCM", false, ["decrypt"]);
   return td.decode(await S.decrypt({ name: "AES-GCM", iv: unb64(box.iv), additionalData: te.encode(name) }, k, unb64(box.ct)));
 }
+async function sealBox(keys, name, text) {
+  const cek = crypto.getRandomValues(new Uint8Array(32)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const k = await S.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const box = { v: 2, iv: b64(iv), ct: b64(await S.encrypt({ name: "AES-GCM", iv, additionalData: te.encode(name) }, k, te.encode(text))), r: [] };
+  for (const [id, p] of [["u", keys.pub], ["pc", keys.pc]]) {
+    if (!p) continue;
+    const pub = await S.importKey("raw", unb64(p), EC, false, []);
+    const eph = await S.generateKey(EC, true, ["deriveBits"]);
+    const epk = new Uint8Array(await S.exportKey("raw", eph.publicKey));
+    const w = await wrapKey(await S.deriveBits({ name: "ECDH", public: pub }, eph.privateKey, 256), epk, "encrypt");
+    const wiv = crypto.getRandomValues(new Uint8Array(12));
+    box.r.push({ id, epk: b64(epk), iv: b64(wiv), k: b64(await S.encrypt({ name: "AES-GCM", iv: wiv, additionalData: te.encode(name + "|" + id) }, w, cek)) });
+  }
+  return JSON.stringify(box);
+}
+const importPriv = pkcs8 => S.importKey("pkcs8", pkcs8, EC, false, ["deriveBits"]);
 
 const DB = "kalender", ST = "s";
 function idb(mode, fn) {
@@ -85,47 +115,40 @@ function idb(mode, fn) {
     };
   });
 }
-const remember = (priv, user) => idb("readwrite", st => st.put({ priv, user }, "k"));
-const recall = () => idb("readonly", st => st.get("k")).catch(() => null);
-const forget = () => idb("readwrite", st => st.delete("k")).catch(() => {});
+const put = (k, v) => idb("readwrite", st => st.put(v, k));
+const read = k => idb("readonly", st => st.get(k)).catch(() => null);
+const del = k => idb("readwrite", st => st.delete(k)).catch(() => {});
 
-let priv = null, user = "", lastData = "";
+let priv = null, user = "", keys = null, memToken = "";
 
 async function start() {
+  keys = await get("keys.json");
   const app = JSON.parse(await openBox(priv, "app", await get("app.enc")));
-  const raw = await get("data.enc", false);
-  lastData = raw;
-  const data = await openBox(priv, "data", JSON.parse(raw));
   const K = {
-    user, data,
-    async poll() {
-      const r = await get("data.enc", false);
-      if (r === lastData) return null;
-      lastData = r;
-      return openBox(priv, "data", JSON.parse(r));
+    user, app,
+    open: (name, text) => openBox(priv, name, JSON.parse(text)),
+    seal: (name, text) => sealBox(keys, name, text),
+    pages: name => get(name, false),
+    rewrap: (k, oldPw, newPw) => rewrap(k, user, oldPw, newPw),
+    b64text: t => b64(te.encode(t)),
+    textb64: s => td.decode(unb64(s.replace(/\s/g, ""))),
+    async token() {
+      if (memToken) return memToken;
+      const t = await read("t");
+      if (!t) return "";
+      try { memToken = td.decode(await S.decrypt({ name: "AES-GCM", iv: t.iv }, t.key, t.ct)); } catch { memToken = ""; }
+      return memToken;
     },
-    async logout() { await forget(); priv = null; location.reload(); },
-    async changePassword(oldPw, newPw, token) {
-      const api = "https://api.github.com/repos/" + app.repo + "/contents/keys.json";
-      const h = { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
-      const cur = await fetch(api + "?ref=main", { headers: h, cache: "no-store" });
-      if (cur.status === 401) throw new Error("Token ungültig oder abgelaufen.");
-      if (!cur.ok) throw new Error("Token hat keinen Zugriff auf das Repo (" + cur.status + ").");
-      const meta = await cur.json();
-      const keys = JSON.parse(td.decode(unb64(meta.content.replace(/\n/g, ""))));
-      let pkcs8;
-      try { pkcs8 = await unwrapPkcs8(keys, user, oldPw); } catch { throw new Error("Aktuelles Passwort stimmt nicht."); }
-      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-      keys.kdf = { name: "PBKDF2", hash: "SHA-256", iter: Math.max(600000, keys.kdf.iter), salt: b64(salt) };
-      const k = await kek(user, newPw, keys.kdf);
-      keys.key = { iv: b64(iv), ct: b64(await S.encrypt({ name: "AES-GCM", iv, additionalData: te.encode("key") }, k, pkcs8)) };
-      const body = JSON.stringify(keys, null, 1) + "\n";
-      const put = await fetch(api, { method: "PUT", headers: h, body: JSON.stringify({
-        message: "Update keys", sha: meta.sha, branch: "main",
-        content: btoa(body),
-        committer: app.committer, author: app.committer }) });
-      if (!put.ok) throw new Error("Speichern abgelehnt (" + put.status + "). Token braucht Contents: Read and write.");
-    }
+    async setToken(tok, keep) {
+      memToken = tok;
+      await del("t");
+      if (tok && keep) {
+        const key = await S.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        await put("t", { key, iv, ct: await S.encrypt({ name: "AES-GCM", iv }, key, te.encode(tok)) });
+      }
+    },
+    async logout() { await del("k"); await del("t"); memToken = ""; priv = null; location.reload(); }
   };
   const style = document.createElement("style");
   style.textContent = app.css;
@@ -137,10 +160,10 @@ async function start() {
 }
 
 async function boot() {
-  const saved = await recall();
+  const saved = await read("k");
   if (saved && saved.priv) {
     priv = saved.priv; user = saved.user;
-    try { await start(); return; } catch (e) { await forget(); priv = null; }
+    try { await start(); return; } catch (e) { console.error(e); await del("k"); priv = null; }
   }
   $("gate").hidden = false;
   $("u").focus();
@@ -151,13 +174,13 @@ $("f").onsubmit = async ev => {
   const b = $("b"), msg = $("msg");
   b.disabled = true; msg.className = "wait"; msg.textContent = "Prüfe…";
   try {
-    const keys = await get("keys.json");
+    const k = await get("keys.json");
     let pkcs8;
-    try { pkcs8 = await unwrapPkcs8(keys, $("u").value, $("p").value); }
+    try { pkcs8 = await unwrapPkcs8(k, $("u").value, $("p").value); }
     catch { throw new Error("Benutzer oder Passwort falsch."); }
     priv = await importPriv(pkcs8);
     user = $("u").value.trim().toLowerCase();
-    if ($("r").checked) await remember(priv, user);
+    if ($("r").checked) await put("k", { priv, user });
     $("p").value = "";
     await start();
   } catch (e) {
