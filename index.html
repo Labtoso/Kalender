@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Kalender</title>
+<link rel="icon" href="data:,">
+<style id="gate-css">
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1e1e1e);--bg2:light-dark(#f6f6f6,#262626);--bg3:light-dark(#ebebeb,#2f2f2f);--line:light-dark(#e3e3e3,#363636);--ink:light-dark(#222,#dadada);--mute:light-dark(#5c5c5c,#a3a3a3);--faint:light-dark(#8a8a8a,#6f6f6f);--acc:light-dark(#7046e0,#9b82f5);--accs:light-dark(#7046e0,#8b6cef);--accbg:light-dark(rgba(112,70,224,.10),rgba(139,108,239,.16));--warn:light-dark(#c4382f,#fb6a5e)}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Segoe UI",Inter,sans-serif}
+#gate{min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg2)}
+#gate form{width:min(360px,100%);background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:26px 24px 22px}
+#gate h1{font-size:20px;margin:0 0 18px;font-weight:600}
+label{display:block;font-size:13px;color:var(--mute);margin:12px 0 4px}
+input[type=text],input[type=password]{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-height:42px}
+input:focus{border-color:var(--acc);outline:none;box-shadow:0 0 0 2px var(--accbg)}
+.chk{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mute);margin:14px 0 0}
+.chk input{accent-color:var(--accs);width:16px;height:16px;margin:0}
+button{font:inherit;width:100%;margin-top:18px;min-height:42px;border-radius:6px;border:1px solid var(--accs);background:var(--accs);color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+#msg{min-height:22px;font-size:14px;color:var(--warn);margin:10px 0 0}
+#msg.wait{color:var(--mute)}
+</style>
+</head>
+<body>
+<div id="gate" hidden>
+ <form id="f" autocomplete="on">
+  <h1>Anmelden</h1>
+  <label for="u">Benutzer</label>
+  <input type="text" id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+  <label for="p">Passwort</label>
+  <input type="password" id="p" name="password" autocomplete="current-password" required>
+  <label class="chk"><input type="checkbox" id="r"> Auf diesem Gerät angemeldet bleiben</label>
+  <button id="b">Anmelden</button>
+  <p id="msg" role="status"></p>
+ </form>
+</div>
+<script>
+(() => {
+const INFO = new TextEncoder().encode("kalender/v1");
+const te = new TextEncoder(), td = new TextDecoder();
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const S = crypto.subtle;
+const $ = id => document.getElementById(id);
+const get = async (name, json = true) => {
+  const r = await fetch(name + "?t=" + Date.now(), { cache: "no-store" });
+  if (!r.ok) throw new Error(name + ": " + r.status);
+  return json ? r.json() : r.text();
+};
+
+async function kek(user, pw, kdf) {
+  const base = await S.importKey("raw", te.encode(user.trim().toLowerCase() + "\n" + pw), "PBKDF2", false, ["deriveKey"]);
+  return S.deriveKey({ name: "PBKDF2", hash: kdf.hash, salt: unb64(kdf.salt), iterations: kdf.iter }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function unwrapPkcs8(keys, user, pw) {
+  const k = await kek(user, pw, keys.kdf);
+  return S.decrypt({ name: "AES-GCM", iv: unb64(keys.key.iv), additionalData: te.encode("key") }, k, unb64(keys.key.ct));
+}
+const importPriv = (pkcs8, ext = false) => S.importKey("pkcs8", pkcs8, { name: "ECDH", namedCurve: "P-256" }, ext, ["deriveBits"]);
+
+async function openBox(priv, name, box) {
+  const epk = unb64(box.epk);
+  const pub = await S.importKey("raw", epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const bits = await S.deriveBits({ name: "ECDH", public: pub }, priv, 256);
+  const hk = await S.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+  const k = await S.deriveKey({ name: "HKDF", hash: "SHA-256", salt: epk, info: INFO }, hk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  return td.decode(await S.decrypt({ name: "AES-GCM", iv: unb64(box.iv), additionalData: te.encode(name) }, k, unb64(box.ct)));
+}
+
+const DB = "kalender", ST = "s";
+function idb(mode, fn) {
+  return new Promise((res, rej) => {
+    const o = indexedDB.open(DB, 1);
+    o.onupgradeneeded = () => o.result.createObjectStore(ST);
+    o.onerror = () => rej(o.error);
+    o.onsuccess = () => {
+      const tx = o.result.transaction(ST, mode), st = tx.objectStore(ST), r = fn(st);
+      tx.oncomplete = () => { o.result.close(); res(r && r.result); };
+      tx.onerror = () => rej(tx.error);
+    };
+  });
+}
+const remember = (priv, user) => idb("readwrite", st => st.put({ priv, user }, "k"));
+const recall = () => idb("readonly", st => st.get("k")).catch(() => null);
+const forget = () => idb("readwrite", st => st.delete("k")).catch(() => {});
+
+let priv = null, user = "", lastData = "";
+
+async function start() {
+  const app = JSON.parse(await openBox(priv, "app", await get("app.enc")));
+  const raw = await get("data.enc", false);
+  lastData = raw;
+  const data = await openBox(priv, "data", JSON.parse(raw));
+  const K = {
+    user, data,
+    async poll() {
+      const r = await get("data.enc", false);
+      if (r === lastData) return null;
+      lastData = r;
+      return openBox(priv, "data", JSON.parse(r));
+    },
+    async logout() { await forget(); priv = null; location.reload(); },
+    async changePassword(oldPw, newPw, token) {
+      const api = "https://api.github.com/repos/" + app.repo + "/contents/keys.json";
+      const h = { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
+      const cur = await fetch(api + "?ref=main", { headers: h, cache: "no-store" });
+      if (cur.status === 401) throw new Error("Token ungültig oder abgelaufen.");
+      if (!cur.ok) throw new Error("Token hat keinen Zugriff auf das Repo (" + cur.status + ").");
+      const meta = await cur.json();
+      const keys = JSON.parse(td.decode(unb64(meta.content.replace(/\n/g, ""))));
+      let pkcs8;
+      try { pkcs8 = await unwrapPkcs8(keys, user, oldPw); } catch { throw new Error("Aktuelles Passwort stimmt nicht."); }
+      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+      keys.kdf = { name: "PBKDF2", hash: "SHA-256", iter: Math.max(600000, keys.kdf.iter), salt: b64(salt) };
+      const k = await kek(user, newPw, keys.kdf);
+      keys.key = { iv: b64(iv), ct: b64(await S.encrypt({ name: "AES-GCM", iv, additionalData: te.encode("key") }, k, pkcs8)) };
+      const body = JSON.stringify(keys, null, 1) + "\n";
+      const put = await fetch(api, { method: "PUT", headers: h, body: JSON.stringify({
+        message: "Update keys", sha: meta.sha, branch: "main",
+        content: btoa(body),
+        committer: app.committer, author: app.committer }) });
+      if (!put.ok) throw new Error("Speichern abgelehnt (" + put.status + "). Token braucht Contents: Read and write.");
+    }
+  };
+  const style = document.createElement("style");
+  style.textContent = app.css;
+  document.getElementById("gate-css").remove();
+  document.head.appendChild(style);
+  document.title = app.title;
+  document.body.innerHTML = app.html;
+  new Function("K", app.js)(K);
+}
+
+async function boot() {
+  const saved = await recall();
+  if (saved && saved.priv) {
+    priv = saved.priv; user = saved.user;
+    try { await start(); return; } catch (e) { await forget(); priv = null; }
+  }
+  $("gate").hidden = false;
+  $("u").focus();
+}
+
+$("f").onsubmit = async ev => {
+  ev.preventDefault();
+  const b = $("b"), msg = $("msg");
+  b.disabled = true; msg.className = "wait"; msg.textContent = "Prüfe…";
+  try {
+    const keys = await get("keys.json");
+    let pkcs8;
+    try { pkcs8 = await unwrapPkcs8(keys, $("u").value, $("p").value); }
+    catch { throw new Error("Benutzer oder Passwort falsch."); }
+    priv = await importPriv(pkcs8);
+    user = $("u").value.trim().toLowerCase();
+    if ($("r").checked) await remember(priv, user);
+    $("p").value = "";
+    await start();
+  } catch (e) {
+    msg.className = ""; msg.textContent = e.message || String(e);
+    b.disabled = false; $("p").select();
+  }
+};
+boot();
+})();
+</script>
+</body>
+</html>
